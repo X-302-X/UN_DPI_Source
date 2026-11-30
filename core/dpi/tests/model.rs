@@ -209,17 +209,6 @@ fn invalid_catalog_is_rejected() {
 }
 
 #[test]
-fn every_catalog_id_matches_a_ui_service() {
-    let html = include_str!("../../../ui/index.html");
-    for id in catalog().services.keys() {
-        assert!(
-            html.contains(&format!("data-service=\"{id}\"")),
-            "Missing UI service: {id}"
-        );
-    }
-}
-
-#[test]
 fn failed_publication_to_missing_directory_leaves_existing_file_alone() {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(

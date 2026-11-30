@@ -4,7 +4,8 @@ use umbranet_dpi::strategy::{Action, Strategy};
 use umbranet_dpi::traffic::filter::{HostList, IpSet};
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("umbranet-profiles-{}-{}", name, std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("umbranet-profiles-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -37,8 +38,11 @@ fn loads_sorts_and_selects_profiles() {
 
     assert_eq!(profiles.selected_id(), None);
     let selected = profiles.ensure_selected().unwrap();
-    assert_eq!(selected.as_deref(), Some("a-profile"));
-    assert_eq!(profiles.selected_id().as_deref(), Some("a-profile"));
+    assert_eq!(
+        selected, None,
+        "без pass-through активный профиль не выбирается автоматически"
+    );
+    assert_eq!(profiles.selected_id(), None);
 
     profiles.select("b-profile").unwrap();
     assert_eq!(profiles.selected_id().as_deref(), Some("b-profile"));
@@ -78,17 +82,16 @@ fn udp_fake_action_is_parsed() {
     assert_eq!(fooling.len(), 2);
     assert!(matches!(strategy.actions[0], Action::UdpFake { .. }));
     // TCP-план при этом пустой, но не паникует
-    let plan = strategy.to_desync_plan(None);
+    let plan = strategy.to_desync_plan(None).unwrap();
     assert!(plan.splits.is_empty());
     assert!(!plan.fake);
 }
 
 #[test]
 fn engine_passes_through_foreign_traffic() {
-    let strategy = Strategy::from_json(
-        r#"{"version":1,"id":"p","name":"P","actions":["pass_through"]}"#,
-    )
-    .unwrap();
+    let strategy =
+        Strategy::from_json(r#"{"version":1,"id":"p","name":"P","actions":["pass_through"]}"#)
+            .unwrap();
     let mut engine = Engine::new(strategy, HostList::default(), IpSet::default());
 
     // IPv4 TCP 443 с payload
@@ -125,4 +128,121 @@ fn hostlist_and_ipset_filtering() {
     assert!(set.contains("8.8.8.8".parse().unwrap()));
     assert!(set.contains("2a00:1450::1".parse().unwrap()));
     assert!(!set.contains("2a00:1451::1".parse().unwrap()));
+}
+
+#[test]
+fn safe_default_is_pass_through_and_existing_selection_is_preserved() {
+    let dir = temp_dir("safe-default");
+    write(
+        &dir,
+        "a.json",
+        r#"{"version":1,"id":"aaa-active","name":"Active","actions":[{"disorder":{"positions":["sld"]}}]}"#,
+    );
+    write(
+        &dir,
+        "pass-through.json",
+        r#"{"version":1,"id":"pass-through","name":"Safe","actions":["pass_through"]}"#,
+    );
+    let p = Profiles::load(&dir).unwrap();
+    assert_eq!(
+        p.ensure_selected().unwrap().as_deref(),
+        Some("pass-through")
+    );
+    p.select("aaa-active").unwrap();
+    assert_eq!(p.ensure_selected().unwrap().as_deref(), Some("aaa-active"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pass_through_name_does_not_make_active_strategy_safe() {
+    let dir = temp_dir("fake-safe");
+    write(
+        &dir,
+        "evil.json",
+        r#"{"version":1,"id":"pass-through","name":"Not safe","actions":[{"disorder":{"positions":["sld"]}}]}"#,
+    );
+    let p = Profiles::load(&dir).unwrap();
+    assert_eq!(p.ensure_selected().unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bundled_original_uz1_is_listed_preserved_and_not_executable() {
+    use umbranet_dpi::{store::Store, strategy::LegacyUz1};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../strtegs_Uz");
+    let original = std::fs::read_to_string(root.join("uz1.json")).unwrap();
+    let input: LegacyUz1 = serde_json::from_str(&original).unwrap();
+    assert_eq!(input.id, "uz1");
+    assert_eq!(input.hostlist.len(), 0);
+    assert_eq!(input.args.iter().filter(|arg| *arg == "--new").count(), 2);
+    assert!(input
+        .args
+        .contains(&"--dpi-desync-split-seqovl=681".to_string()));
+    assert!(input
+        .args
+        .contains(&"--dpi-desync-split-seqovl=664".to_string()));
+    assert_eq!(
+        input
+            .args
+            .iter()
+            .filter(|arg| *arg == "--dpi-desync-fooling=ts")
+            .count(),
+        2
+    );
+    let profiles = Profiles::load(&root).unwrap();
+    let loaded = profiles.get("uz1").unwrap();
+    let [Action::LegacyUz1 { profile }] = loaded.actions.as_slice() else {
+        panic!("legacy data lost")
+    };
+    assert_eq!(profile, &input); // including order, repeats, duplicate flags and placeholders
+    assert!(
+        profiles
+            .list()
+            .iter()
+            .find(|p| p.id == "uz1")
+            .unwrap()
+            .implementation_pending
+    );
+    assert!(!loaded.is_pass_through());
+    assert!(loaded.to_desync_plan(None).is_err());
+    let restored = Strategy::from_json(&serde_json::to_string(loaded).unwrap()).unwrap();
+    assert_eq!(restored.actions, loaded.actions);
+    let dir = temp_dir("legacy-plan");
+    let mut store = Store::open(&dir).unwrap();
+    store.apply("service", "youtube", true).unwrap();
+    let plan = store.prepare_session(loaded).unwrap();
+    let inspected = plan.inspect_uz1().unwrap();
+    assert_eq!(
+        inspected.matching_sections(umbranet_dpi::uz1_plan::Protocol::Tcp, 443),
+        [1, 2]
+    );
+    assert!(plan.check_known_limits().unwrap_err().contains("Uz1"));
+    assert!(plan.make_offline_engine(None).is_err());
+    assert!(plan.make_guarded_engine(None).is_err());
+    assert!(umbranet_dpi::safety::active_start_guard().is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn uz1_rejects_ambiguous_formats_and_cannot_be_silently_mixed() {
+    let text = include_str!("../../../strtegs_Uz/uz1.json");
+    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    for (field, value) in [
+        ("enabled", serde_json::json!(false)),
+        ("hostlist", serde_json::json!(["other.example"])),
+        ("id", serde_json::json!("unknown")),
+        ("unexpected", serde_json::json!(true)),
+        ("args", serde_json::json!([])),
+    ] {
+        let mut changed = v.clone();
+        changed[field] = value;
+        assert!(
+            Strategy::from_profile_json(&changed.to_string()).is_err(),
+            "accepted {field}"
+        );
+    }
+    let mut strategy = Strategy::from_profile_json(text).unwrap();
+    strategy.actions.push(Action::PassThrough);
+    assert!(Strategy::from_json(&serde_json::to_string(&strategy).unwrap()).is_err());
+    assert!(strategy.to_desync_plan(None).is_err());
 }

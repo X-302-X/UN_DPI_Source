@@ -1,0 +1,11 @@
+# Сборка Rust
+**/target/
+
+# Локальные пользовательские данные и журналы
+**/selection.json
+**/active-domains.txt
+**/autohostlist.txt
+**/selected-strategy.txt
+**/logs/
+.env
+.env.*
