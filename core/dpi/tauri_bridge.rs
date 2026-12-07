@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::State;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use umbranet_dpi::layout::AppPaths;
@@ -14,7 +14,7 @@ impl DpiState {
     }
 }
 
-fn app_root() -> Result<PathBuf, String> {
+pub(crate) fn app_root() -> Result<PathBuf, String> {
     if cfg!(debug_assertions) {
         return Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
     }
@@ -54,13 +54,70 @@ pub async fn dpi_apply(
     }
 }
 
-pub struct DiagnosticState(umbranet_dpi::diagnostics::session::Diagnostics);
-impl DiagnosticState {
-    pub fn new() -> Self {
-        Self(umbranet_dpi::diagnostics::session::Diagnostics::new(
-            std::time::Duration::from_secs(30),
-        ))
+#[derive(Clone)]
+struct StopView {
+    phase: &'static str, // idle, recovering, stopping, complete, failed
+    message: Option<String>,
+    owned_closed: bool,
+    auto_fault: bool,
+    service_status: Option<&'static str>,
+    probe_phase: &'static str,
+    probe_message: Option<String>,
+    probe_blocked: bool,
+}
+impl StopView {
+    fn check_probe_clear(&self) -> Result<(), String> {
+        if self.probe_phase == "running" || self.probe_blocked {
+            Err("Loopback-проверка выполняется или её закрытие не подтверждено; остальные операции WinDivert заблокированы".into())
+        } else {
+            Ok(())
+        }
     }
+    fn probe_json(&self) -> serde_json::Value {
+        serde_json::json!({"phase": self.probe_phase, "message": self.probe_message, "blocked": self.probe_blocked})
+    }
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({"phase":self.phase, "message":self.message,
+            "owned_closed":self.owned_closed, "auto_fault":self.auto_fault, "service_status":self.service_status})
+    }
+}
+pub struct DiagnosticState(
+    Arc<umbranet_dpi::diagnostics::session::Diagnostics>,
+    Arc<Mutex<StopView>>,
+);
+impl DiagnosticState {
+    pub fn probe_running_or_unknown(&self) -> bool {
+        self.1
+            .lock()
+            .map(|gate| gate.probe_phase == "running")
+            .unwrap_or(true)
+    }
+    pub fn new() -> Self {
+        Self(
+            Arc::new(umbranet_dpi::diagnostics::session::Diagnostics::new(
+                std::time::Duration::from_secs(30),
+            )),
+            Arc::new(Mutex::new(StopView {
+                phase: "idle",
+                message: None,
+                owned_closed: false,
+                auto_fault: false,
+                service_status: None,
+                probe_phase: "idle",
+                probe_message: None,
+                probe_blocked: false,
+            })),
+        )
+    }
+}
+
+#[tauri::command]
+pub fn dpi_control_status(state: State<'_, DiagnosticState>) -> Result<serde_json::Value, String> {
+    state
+        .1
+        .lock()
+        .map(|v| v.json())
+        .map_err(|_| "Состояние общей остановки недоступно".to_string())
 }
 
 #[tauri::command]
@@ -71,14 +128,111 @@ pub fn dpi_diagnostic_status(
 }
 
 #[tauri::command]
+pub fn dpi_loopback_status(state: State<'_, DiagnosticState>) -> Result<serde_json::Value, String> {
+    state
+        .1
+        .lock()
+        .map(|gate| gate.probe_json())
+        .map_err(|_| "Состояние loopback-проверки недоступно".into())
+}
+
+/// Ручной opt-in тест в отдельном процессе, без запуска DPI.
+#[tauri::command]
+pub fn dpi_loopback_start(
+    diagnostic: State<'_, DiagnosticState>,
+    strategy: State<'_, StrategyState>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let mut gate = diagnostic
+            .1
+            .lock()
+            .map_err(|_| "Состояние общей остановки недоступно".to_string())?;
+        gate.check_probe_clear()?;
+        if matches!(gate.phase, "stopping" | "recovering" | "failed") {
+            return Err("Предыдущая остановка DPI не подтверждена".into());
+        }
+        let view = diagnostic.0.view()?;
+        if view.busy
+            || matches!(
+                view.phase,
+                umbranet_dpi::diagnostics::session::Phase::Error
+                    | umbranet_dpi::diagnostics::session::Phase::StopFailed
+            )
+        {
+            return Err("Сначала завершите пассивную проверку и устраните её ошибки".into());
+        }
+        let inner = strategy.try_lock()?;
+        if inner.running_id.is_some()
+            || inner.channel.is_some()
+            || inner.worker.is_some()
+            || inner.supervisor.is_some()
+            || inner.stop.is_some()
+        {
+            return Err("Сначала полностью остановите DPI".into());
+        }
+        let dll = AppPaths::new(&app_root()?).driver_dll();
+        let helper = dll
+            .parent()
+            .ok_or("Не найдена папка драйвера")?
+            .join("loopback_probe.exe");
+        gate.probe_phase = "running";
+        gate.probe_message = Some("Выполняется локальная проверка в отдельном процессе".into());
+        let shared = diagnostic.1.clone();
+        let spawn = std::thread::Builder::new().name("umbra-loopback-supervisor".into()).spawn(move || {
+            let result = std::panic::catch_unwind(|| umbranet_dpi::loopback_job::run(&helper, std::time::Duration::from_secs(40)));
+            if let Ok(mut gate) = shared.lock() {
+                match result {
+                    Ok(outcome) => {
+                        gate.probe_phase = if outcome.success { "finished" } else { "error" };
+                        gate.probe_blocked = outcome.spawned && !outcome.success;
+                        gate.probe_message = Some(outcome.detail);
+                    }
+                    Err(_) => {
+                        gate.probe_phase = "error";
+                        gate.probe_blocked = true;
+                        gate.probe_message = Some("Ошибка наблюдения за тестом; процесс и закрытие WinDivert не подтверждены".into());
+                    }
+                }
+            }
+        });
+        if let Err(e) = spawn {
+            gate.probe_phase = "error";
+            gate.probe_message = Some(format!("Не удалось создать поток запуска проверки: {e}"));
+            return Err(gate.probe_message.clone().unwrap());
+        }
+        drop(inner);
+        Ok(gate.probe_json())
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (diagnostic, strategy);
+        Err("Loopback-проверка доступна только в Windows x64".into())
+    }
+}
+
+#[tauri::command]
+pub fn dpi_diagnostic_clear_events(state: State<'_, DiagnosticState>) -> Result<(), String> {
+    state.0.clear_events()
+}
+
+#[tauri::command]
 pub async fn dpi_diagnostic_start(
     dpi: State<'_, DpiState>,
     diagnostic: State<'_, DiagnosticState>,
 ) -> Result<umbranet_dpi::diagnostics::session::View, String> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        use std::sync::Arc;
         use umbranet_dpi::diagnostics::windows::WindowsBackend;
+        // Start is serialized against the stop reservation.
+        let gate = diagnostic
+            .1
+            .lock()
+            .map_err(|_| "Состояние общей остановки недоступно".to_string())?;
+        gate.check_probe_clear()?;
+        if matches!(gate.phase, "stopping" | "recovering" | "failed") {
+            return Err("Общая остановка не подтверждена; диагностика заблокирована".into());
+        }
         let (plan, selected) = {
             let locked = dpi
                 .0
@@ -101,6 +255,48 @@ pub async fn dpi_diagnostic_start(
     }
 }
 
+/// Отдельный пассивный NETWORK SNIFF: включает трафик других приложений на
+/// web-портах, не применяет стратегии и не доказывает отсутствие LSO.
+#[tauri::command]
+pub async fn dpi_tcp_diagnostic_start(
+    diagnostic: State<'_, DiagnosticState>,
+    strategy: State<'_, StrategyState>,
+) -> Result<umbranet_dpi::diagnostics::session::View, String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let gate = diagnostic
+            .1
+            .lock()
+            .map_err(|_| "Состояние общей остановки недоступно".to_string())?;
+        gate.check_probe_clear()?;
+        if matches!(gate.phase, "stopping" | "recovering" | "failed") {
+            return Err("Общая остановка не подтверждена; диагностика заблокирована".into());
+        }
+        let inner = strategy.try_lock()?;
+        if inner.running_id.is_some()
+            || inner.channel.is_some()
+            || inner.worker.is_some()
+            || inner.supervisor.is_some()
+            || inner.stop.is_some()
+        {
+            return Err("Сначала полностью остановите активный DPI".into());
+        }
+        let path = AppPaths::new(&app_root()?).driver_dll();
+        diagnostic.0.start(
+            Arc::new(umbranet_dpi::diagnostics::windows::TcpMetadataBackend::new(
+                path,
+            )),
+            umbranet_dpi::capture::CapturePlan::tcp_metadata_diagnostic(),
+            std::collections::BTreeSet::new(),
+        )
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (diagnostic, strategy);
+        Err("Диагностика доступна только в Windows x64".into())
+    }
+}
+
 #[tauri::command]
 pub async fn dpi_diagnostic_stop(
     state: State<'_, DiagnosticState>,
@@ -110,13 +306,9 @@ pub async fn dpi_diagnostic_stop(
 
 // ---- Пресеты стратегий и управление активным движком ----
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use umbranet_dpi::autohostlist::AutoHostList;
-use umbranet_dpi::engine::Engine;
 use umbranet_dpi::profiles::{Profiles, Summary};
-
-const ENGINE_FILTER: &str = "!loopback and ((tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443) or udp.DstPort == 443 or (udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 65535))";
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 type SharedChannel = Arc<umbranet_dpi::capture::windivert::DivertChannel>;
@@ -140,10 +332,11 @@ impl StrategyView {
             .iter()
             .map(|s| {
                 format!(
-                    "{{\"id\":{},\"name\":{},\"file\":{}}}",
+                    "{{\"id\":{},\"name\":{},\"file\":{},\"implementation_pending\":{}}}",
                     quote(&s.id),
                     quote(&s.name),
-                    quote(&s.file)
+                    quote(&s.file),
+                    s.implementation_pending
                 )
             })
             .collect();
@@ -172,15 +365,19 @@ fn opt(value: &Option<String>) -> String {
 }
 
 pub struct StrategyState {
-    inner: Mutex<StrategyInner>,
+    inner: Arc<Mutex<StrategyInner>>,
 }
 
 struct StrategyInner {
     profiles: Result<Profiles, String>,
     stop: Option<Arc<AtomicBool>>,
     channel: Option<SharedChannel>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<umbranet_dpi::capture::active_stop::Worker>,
+    supervisor: Option<Arc<umbranet_dpi::capture::active_supervisor::Supervisor>>,
     events: Option<std::sync::mpsc::Receiver<String>>,
+    /// Счётчики движка, которые рабочий поток обновляет, а UI читает.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    live_stats: Option<Arc<Mutex<umbranet_dpi::engine::EngineStats>>>,
     running_id: Option<String>,
     last_error: Option<String>,
     auto_domains: Vec<String>,
@@ -196,16 +393,19 @@ impl StrategyState {
                 Ok(p)
             });
         Self {
-            inner: Mutex::new(StrategyInner {
+            inner: Arc::new(Mutex::new(StrategyInner {
                 profiles,
                 stop: None,
                 channel: None,
                 worker: None,
+                supervisor: None,
                 events: None,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                live_stats: None,
                 running_id: None,
                 last_error: None,
                 auto_domains: Vec::new(),
-            }),
+            })),
         }
     }
 
@@ -217,19 +417,13 @@ impl StrategyState {
 }
 
 fn drain_events(inner: &mut StrategyInner) {
-    let failed = if let Some(rx) = &inner.events {
-        let mut failed = false;
+    if let Some(rx) = &inner.events {
         while let Ok(text) = rx.try_recv() {
             inner.last_error = Some(text);
-            failed = true;
         }
-        failed
-    } else {
-        false
-    };
-    if failed {
-        stop_worker(inner);
     }
+    // Не считать worker освобождённым только по событию ошибки.
+    // До включения активного Start требуется автоматический безопасный cleanup.
 }
 
 fn build_view(inner: &mut StrategyInner) -> StrategyView {
@@ -247,22 +441,6 @@ fn build_view(inner: &mut StrategyInner) -> StrategyView {
     }
 }
 
-fn stop_worker(inner: &mut StrategyInner) {
-    if let Some(flag) = inner.stop.take() {
-        flag.store(true, Ordering::Relaxed);
-    }
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    if let Some(channel) = inner.channel.take() {
-        // Отменяет заблокированный WinDivertRecv, иначе join повиснет.
-        let _ = channel.shutdown();
-    }
-    if let Some(handle) = inner.worker.take() {
-        let _ = handle.join();
-    }
-    inner.events = None;
-    inner.running_id = None;
-}
-
 #[tauri::command]
 pub fn dpi_strategy_list(state: State<'_, StrategyState>) -> Result<String, String> {
     let mut inner = state.try_lock()?;
@@ -271,13 +449,15 @@ pub fn dpi_strategy_list(state: State<'_, StrategyState>) -> Result<String, Stri
 }
 
 #[tauri::command]
-pub fn dpi_strategy_select(
-    state: State<'_, StrategyState>,
-    id: String,
-) -> Result<String, String> {
+pub fn dpi_strategy_select(state: State<'_, StrategyState>, id: String) -> Result<String, String> {
     let mut inner = state.try_lock()?;
-    if inner.running_id.is_some() {
-        return Err("Сначала остановите обход, затем меняйте стратегию".into());
+    if inner.running_id.is_some()
+        || inner.channel.is_some()
+        || inner.worker.is_some()
+        || inner.supervisor.is_some()
+        || inner.stop.is_some()
+    {
+        return Err("Сначала полностью остановите DPI, затем меняйте стратегию".into());
     }
     {
         let profiles = match &inner.profiles {
@@ -293,11 +473,31 @@ pub fn dpi_strategy_select(
 /// Включает активный движок на выбранной стратегии.
 /// Требует прав администратора и наличия WinDivert.dll рядом с драйвером.
 #[tauri::command]
-pub async fn dpi_engine_start(state: State<'_, StrategyState>) -> Result<String, String> {
+pub async fn dpi_engine_start(
+    state: State<'_, StrategyState>,
+    diagnostic: State<'_, DiagnosticState>,
+    dpi: State<'_, DpiState>,
+) -> Result<String, String> {
+    // Эта блокировка остаётся до безопасного запуска, автоочистки и Windows-проверок.
+    umbranet_dpi::safety::active_start_guard().map_err(str::to_string)?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        let (id, strategy, dll) = {
-            let mut inner = state.try_lock()?;
+        // Сериализуем подготовку, открытие и публикацию с общей остановкой и диагностикой.
+        let mut gate = diagnostic
+            .1
+            .lock()
+            .map_err(|_| "Состояние общей остановки недоступно".to_string())?;
+        gate.check_probe_clear()?;
+        if matches!(gate.phase, "stopping" | "recovering" | "failed") {
+            return Err("Предыдущая остановка DPI не подтверждена".into());
+        }
+        if diagnostic.0.view()?.busy {
+            return Err("Сначала остановите пассивную проверку".into());
+        }
+        // Обе блокировки держатся одновременно, поэтому выбранный профиль и
+        // цели фиксируются вместе, до открытия канала и запуска рабочего потока.
+        let mut inner = state.try_lock()?;
+        let (id, plan, dll) = {
             if inner.running_id.is_some() {
                 return Ok(build_view(&mut inner).to_json());
             }
@@ -305,77 +505,378 @@ pub async fn dpi_engine_start(state: State<'_, StrategyState>) -> Result<String,
                 Ok(p) => p,
                 Err(error) => return Err(error.clone()),
             };
-            let id = profiles
-                .selected_id()
-                .ok_or_else(|| "Стратегия не выбрана".to_string())?;
-            let strategy = profiles
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| "Выбранная стратегия не найдена".to_string())?;
-            let dll = umbranet_dpi::layout::AppPaths::new(&app_root()?).driver_dll();
-            (id, strategy, dll)
+            let store = dpi
+                .0
+                .lock()
+                .map_err(|_| "Хранилище DPI недоступно".to_string())?;
+            let store = match &*store {
+                Ok(store) => store,
+                Err(error) => return Err(error.clone()),
+            };
+            let plan = store.prepare_selected_session(profiles)?;
+            plan.check_known_limits()?;
+            let id = plan.strategy().id.clone();
+            let paths = AppPaths::new(&app_root()?);
+            // Без файлов драйвера открывать нечего: это не «небезопасно», а «нечего запускать».
+            umbranet_dpi::safety::check_driver_files(&paths.driver_dll(), &paths.driver_sys())?;
+            (id, plan, paths.driver_dll())
         };
+        let filter = plan.active_capture_filter()?;
+        let auto = AutoHostList::load(&AppPaths::new(&app_root()?).strategy_dir());
+        let auto_domains = auto.domains();
+        // Движок обрабатывает пакеты в живом цикле (run_channel -> process_packet).
+        let mut engine = plan.make_guarded_engine(Some(auto))?;
 
-        let channel = match umbranet_dpi::capture::windivert::DivertChannel::open(&dll, ENGINE_FILTER)
-        {
+        let channel = match umbranet_dpi::capture::windivert::DivertChannel::open(&dll, filter) {
             Ok(channel) => Arc::new(channel),
             Err(e) => {
-                let mut inner = state.try_lock()?;
                 inner.last_error = Some(format!("Не удалось открыть WinDivert: {e}"));
                 return Ok(build_view(&mut inner).to_json());
             }
         };
 
-        // Домены, которые уже ловили RST, сразу попадают в обход.
-        let auto = AutoHostList::load(&umbranet_dpi::layout::AppPaths::new(&app_root()?).strategy_dir());
-        {
-            let mut inner = state.try_lock()?;
-            inner.auto_domains = auto.domains();
-        }
-
         let stop = Arc::new(AtomicBool::new(false));
+        let supervisor = Arc::new(umbranet_dpi::capture::active_supervisor::Supervisor::new());
         let thread_stop = Arc::clone(&stop);
         let thread_channel = Arc::clone(&channel);
+        let thread_supervisor = Arc::clone(&supervisor);
+        let thread_gate = Arc::clone(&diagnostic.1);
+        let thread_strategy = Arc::clone(&state.inner);
         let (events_tx, events_rx) = std::sync::mpsc::channel::<String>();
-        let handle = std::thread::spawn(move || {
-            let mut engine = Engine::with_autohostlist(
-                strategy,
-                umbranet_dpi::traffic::filter::HostList::default(),
-                umbranet_dpi::traffic::filter::IpSet::default(),
-                Some(auto),
-            );
-            let _ = engine.run_channel_with_events(&thread_channel, &thread_stop, Some(events_tx));
-        });
+        // Счётчики, которые рабочий поток обновляет, а UI читает раз в 10 секунд.
+        let live_stats = Arc::new(Mutex::new(umbranet_dpi::engine::EngineStats::default()));
+        let thread_stats = Arc::clone(&live_stats);
+        let handle = match std::thread::Builder::new().name("umbra-dpi-worker".into()).spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.run_channel_with_stats(&thread_channel, &thread_stop, &thread_stats)
+            })) {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(_) => Err("panic рабочего потока DPI".to_string()),
+            };
+            if let Some(report) = thread_supervisor.finish_worker(&*thread_channel, &thread_stop, &result, || {
+                if let Ok(mut gate) = thread_gate.lock() {
+                    if gate.phase == "idle" {
+                        gate.phase = "recovering";
+                        gate.message = Some("Рабочий поток DPI завершился неожиданно; закрываем собственный канал".into());
+                    }
+                }
+            }) {
+                let _ = events_tx.send(report.message.clone());
+                // Если пользователь уже запросил Stop, итог установит его поток.
+                // Порядок блокировок совпадает с запуском и остановкой: gate → strategy.
+                if let Ok(mut gate) = thread_gate.lock() {
+                    if gate.phase == "recovering" || gate.phase == "idle" || gate.phase == "failed" || (gate.phase == "stopping" && report.after_failed_user_shutdown) {
+                        let stopping = gate.phase == "stopping";
+                        let previous = gate.message.take();
+                        if !stopping { gate.phase = "failed"; }
+                        gate.owned_closed = report.owned_closed;
+                        gate.auto_fault = true;
+                        gate.message = Some(match previous { Some(text) => format!("{text}; {}", report.message), None => report.message.clone() });
+                        if let Ok(mut strategy) = thread_strategy.lock() {
+                            strategy.last_error = Some(report.message.clone());
+                            strategy.running_id = None;
+                        }
+                    }
+                }
+                Err(report.message)
+            } else {
+                if let Err(error) = &result { let _ = events_tx.send(format!("Движок остановлен: {error}")); }
+                result
+            }
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                // Поток не создан; только этот поток владеет каналом.
+                use umbranet_dpi::capture::active_stop::ActiveChannel;
+                let shutdown = channel.shutdown_recv();
+                let close = channel.close_checked();
+                let message = format!("Не удалось создать поток DPI: {error}; shutdown: {}; close: {}", shutdown.err().map_or_else(|| "ok".into(), |e| e.to_string()), close.as_ref().err().map_or_else(|| "ok".into(), |e| e.to_string()));
+                gate.phase = "failed";
+                gate.owned_closed = close.is_ok();
+                gate.message = Some(message.clone());
+                inner.last_error = Some(message.clone());
+                if close.is_err() { inner.channel = Some(channel); }
+                return Err(message);
+            }
+        };
 
-        let mut inner = state.try_lock()?;
         inner.stop = Some(stop);
         inner.channel = Some(channel);
         inner.worker = Some(handle);
+        inner.supervisor = Some(supervisor);
         inner.events = Some(events_rx);
+        inner.live_stats = Some(live_stats);
+        inner.auto_domains = auto_domains;
         inner.running_id = Some(id);
         inner.last_error = None;
+        *gate = StopView {
+            phase: "idle",
+            message: None,
+            owned_closed: false,
+            auto_fault: false,
+            service_status: None,
+            probe_phase: "idle",
+            probe_message: None,
+            probe_blocked: false,
+        };
         Ok(build_view(&mut inner).to_json())
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
-        let _ = state;
+        let _ = (state, diagnostic, dpi);
         Err("Активный движок доступен только в Windows x64".into())
     }
 }
 
-#[tauri::command]
-pub fn dpi_engine_stop(state: State<'_, StrategyState>) -> Result<String, String> {
-    let mut inner = state.try_lock()?;
-    stop_worker(&mut inner);
-    // Движок уже остановлен, поэтому перечитываем файл целиком.
-    if let Ok(root) = app_root() {
-        let auto = AutoHostList::load(&umbranet_dpi::layout::AppPaths::new(&root).strategy_dir());
-        inner.auto_domains = auto.domains();
+// Порядок: собственный shutdown -> join -> проверенное close -> диагностика -> SCM.
+// Всё потенциально блокирующее выполняется только в выделенном потоке.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn run_common_stop(
+    strategy: Arc<Mutex<StrategyInner>>,
+    diagnostics: Arc<umbranet_dpi::diagnostics::session::Diagnostics>,
+    control: Arc<Mutex<StopView>>,
+) -> Result<(Option<String>, &'static str), String> {
+    use umbranet_dpi::capture::active_stop::Outcome;
+    use umbranet_dpi::capture::active_supervisor::StopClaim;
+    let (flag, channel, worker, supervisor, claim) = {
+        let mut inner = strategy
+            .lock()
+            .map_err(|_| "Состояние DPI недоступно".to_string())?;
+        let flag = inner.stop.clone().ok_or("Нет флага остановки DPI")?;
+        let channel = inner.channel.clone().ok_or("Нет канала DPI")?;
+        let supervisor = inner
+            .supervisor
+            .clone()
+            .ok_or("Нет координатора остановки DPI")?;
+        if inner.worker.is_none() {
+            return Err("Нет потока DPI".into());
+        }
+        // Владельца выбираем только после успешного создания потока Stop.
+        let claim = supervisor.reserve_user_stop();
+        if claim == StopClaim::AlreadyClaimed {
+            return Err("Владелец остановки DPI уже выбран".into());
+        }
+        let worker = inner.worker.take().ok_or("Нет потока DPI")?;
+        (flag, channel, worker, supervisor, claim)
+    };
+    let worker_error = match supervisor.stop(claim, &*channel, &flag, worker) {
+        Outcome::ShutdownFailed { worker, error } => {
+            // Сохраняем handle даже при ошибке shutdown. Поток может ещё работать;
+            // его результат нельзя объявить успешным или потерять.
+            if let Ok(mut inner) = strategy.lock() {
+                drain_events(&mut inner);
+                let message = match &inner.last_error {
+                    Some(previous) => format!("{error}; {previous}"),
+                    None => error,
+                };
+                inner.worker = Some(worker);
+                return Err(message);
+            }
+            return Err(format!("{error}; состояние потока DPI недоступно"));
+        }
+        Outcome::CloseFailed { error } => return Err(error),
+        Outcome::Closed { worker_error } => worker_error,
+    };
+    // Даже после join и close нельзя уничтожать единственного владельца
+    // неопределённого оригинала. Неизвестность mutex также не считается пустой
+    // ячейкой; в этом случае ресурсы остаются в состоянии ошибки.
+    let retained_status = supervisor
+        .retained_failure_status()
+        .map_err(|_| "Состояние сохранённой записи DPI недоступно".to_string())?;
+    // Подтверждённое удаление записи тоже не превращает прежнюю ошибку в успех.
+    let keep_supervisor = retained_status.present || retained_status.discarded_after_acknowledgement;
+    {
+        let mut inner = strategy
+            .lock()
+            .map_err(|_| "Состояние DPI недоступно после закрытия".to_string())?;
+        inner.channel = None;
+        inner.stop = None;
+        if !keep_supervisor {
+            inner.supervisor = None;
+        }
+        inner.running_id = None;
+        drain_events(&mut inner);
+        inner.events = None;
     }
-    Ok(build_view(&mut inner).to_json())
+    drop(channel);
+    {
+        let mut view = control
+            .lock()
+            .map_err(|_| "Состояние общей остановки недоступно".to_string())?;
+        view.owned_closed = true;
+        view.message = worker_error.clone();
+    }
+    if keep_supervisor {
+        // Удаление записи не отменяет неопределённость исходной отправки и не
+        // разрешает автоматически повторить её или остановить общую службу.
+        let message = if retained_status.present {
+            "Сохранена неопределённая запись DPI; доставка не подтверждена. Закрытие приложения уничтожит запись; общая служба автоматически не останавливалась"
+        } else {
+            "Запись DPI удалена после подтверждения; доставка не подтверждена, общая служба автоматически не останавливалась"
+        };
+        return Err(message.into());
+    }
+    // Диагностический handle тоже нужно закрыть до остановки общей службы.
+    let mut view = diagnostics.view()?;
+    if view.busy {
+        view = diagnostics.stop()?;
+    }
+    let begin = std::time::Instant::now();
+    while view.busy && view.phase != umbranet_dpi::diagnostics::session::Phase::StopFailed {
+        if begin.elapsed() >= std::time::Duration::from_secs(10) {
+            return Err("Пассивная проверка ещё не закрыта; общая служба не остановлена".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        view = diagnostics.view()?;
+    }
+    if view.busy || view.phase == umbranet_dpi::diagnostics::session::Phase::Error {
+        return Err(format!(
+            "Не подтверждено закрытие пассивной проверки: {}. Общая служба не остановлена",
+            view.message
+                .unwrap_or_else(|| "состояние неизвестно".into())
+        ));
+    }
+    let service = umbranet_dpi::capture::driver_service::request_stop_and_confirm(
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|e| format!("Не подтверждена остановка службы WinDivert: {e}"))?;
+    // Это статус SCM, не подтверждение выгрузки всех экземпляров драйвера.
+    Ok((worker_error, service.status))
+}
+
+#[tauri::command]
+pub fn dpi_engine_stop(
+    state: State<'_, StrategyState>,
+    diagnostic: State<'_, DiagnosticState>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let mut gate = diagnostic
+            .1
+            .lock()
+            .map_err(|_| "Состояние общей остановки недоступно".to_string())?;
+        gate.check_probe_clear()?;
+        if gate.phase == "stopping" {
+            return Ok(gate.json());
+        }
+        // После подтверждённого автоматического закрытия та же кнопка Stop
+        // может явно запросить остановку общей службы. Не повторяем close handle.
+        if gate.phase == "failed" && !(gate.auto_fault && gate.owned_closed) {
+            return Err(gate
+                .message
+                .clone()
+                .unwrap_or_else(|| "Остановка не подтверждена".into()));
+        }
+        {
+            let inner = state.try_lock()?;
+            if inner.running_id.is_none()
+                && inner.channel.is_none()
+                && inner.worker.is_none()
+                && inner.supervisor.is_none()
+                && inner.stop.is_none()
+            {
+                return Err(
+                    "Активная сессия DPI не запущена; общая служба не останавливалась".into(),
+                );
+            }
+            if inner.stop.is_none()
+                || inner.channel.is_none()
+                || inner.worker.is_none()
+                || inner.supervisor.is_none()
+            {
+                gate.phase = "failed";
+                gate.message =
+                    Some("Состояние ресурсов DPI неполное; остановка не подтверждена".into());
+                return Err(gate.message.clone().unwrap());
+            }
+        }
+        *gate = StopView {
+            phase: "stopping",
+            message: None,
+            owned_closed: false,
+            auto_fault: false,
+            service_status: None,
+            probe_phase: "idle",
+            probe_message: None,
+            probe_blocked: false,
+        };
+        let strategy = state.inner.clone();
+        let diagnostics = diagnostic.0.clone();
+        let control = diagnostic.1.clone();
+        let spawn = std::thread::Builder::new().name("umbra-dpi-stop".into()).spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_common_stop(strategy, diagnostics, control.clone())));
+            if let Ok(mut gate) = control.lock() {
+                match outcome {
+                    Ok(Ok((worker_error, service))) => {
+                        gate.service_status = Some(service);
+                        if let Some(error) = worker_error { gate.phase = "failed"; gate.message = Some(error); }
+                        else { gate.phase = "complete"; }
+                    }
+                    Ok(Err(error)) => {
+                        gate.phase = "failed";
+                        gate.message = Some(match gate.message.take() { Some(previous) => format!("{previous}; {error}"), None => error });
+                    }
+                    Err(_) => {
+                        gate.phase = "failed";
+                        let error = "Ошибка общей остановки DPI (panic); состояние ресурсов не подтверждено";
+                        gate.message = Some(match gate.message.take() { Some(previous) => format!("{previous}; {error}"), None => error.into() });
+                    }
+                }
+            }
+        });
+        if let Err(error) = spawn {
+            gate.phase = "failed";
+            gate.message = Some(format!("Не удалось запустить остановку DPI: {error}. Рабочий поток может продолжать работу; общая служба не останавливалась."));
+            return Err(gate.message.clone().unwrap());
+        }
+        Ok(gate.json())
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (state, diagnostic);
+        Err("Остановка DPI доступна только в Windows x64".into())
+    }
 }
 
 /// Очищает автоматически собранный список доменов.
+/// Счётчики работающего движка для журнала UI.
+///
+/// Читаются раз в 10 секунд, пока DPI запущен. Отдают только числа и короткий
+/// список доменов — никакого содержимого трафика.
+#[tauri::command]
+pub fn dpi_engine_stats(state: State<'_, StrategyState>) -> Result<String, String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let inner = state.try_lock()?;
+        let running = inner.running_id.is_some();
+        let snapshot = match &inner.live_stats {
+            Some(shared) => shared
+                .lock()
+                .map_err(|_| "Счётчики движка недоступны".to_string())?
+                .clone(),
+            None => umbranet_dpi::engine::EngineStats::default(),
+        };
+        let hosts: Vec<String> = snapshot.hosts.iter().map(|h| quote(h)).collect();
+        return Ok(format!(
+            "{{\"running\":{},\"seen\":{},\"tcp_desynced\":{},\"udp_desynced\":{},\"hosts_matched\":{},\"udp_bindings\":{},\"packets_changed\":{},\"uptime_secs\":{},\"hosts\":[{}]}}",
+            running,
+            snapshot.seen,
+            snapshot.tcp_desynced,
+            snapshot.udp_desynced,
+            snapshot.hosts_matched,
+            snapshot.udp_bindings,
+            snapshot.packets_changed,
+            snapshot.uptime_secs,
+            hosts.join(",")
+        ));
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = state;
+        Ok("{\"running\":false,\"seen\":0,\"tcp_desynced\":0,\"udp_desynced\":0,\"hosts_matched\":0,\"udp_bindings\":0,\"packets_changed\":0,\"uptime_secs\":0,\"hosts\":[]}".to_string())
+    }
+}
+
 #[tauri::command]
 pub fn dpi_autohostlist_clear(state: State<'_, StrategyState>) -> Result<String, String> {
     let mut inner = state.try_lock()?;
@@ -384,4 +885,22 @@ pub fn dpi_autohostlist_clear(state: State<'_, StrategyState>) -> Result<String,
     auto.clear()?;
     inner.auto_domains = Vec::new();
     Ok(build_view(&mut inner).to_json())
+}
+
+#[cfg(test)]
+mod loopback_gate_tests {
+    use super::*;
+    #[test]
+    fn running_and_unconfirmed_probe_exclude_other_windivert_operations() {
+        let state = DiagnosticState::new();
+        let mut gate = state.1.lock().unwrap();
+        assert!(gate.check_probe_clear().is_ok());
+        gate.probe_phase = "running";
+        assert!(gate.check_probe_clear().is_err());
+        gate.probe_phase = "error";
+        gate.probe_blocked = true;
+        assert!(gate.check_probe_clear().is_err());
+        gate.probe_blocked = false;
+        assert!(gate.check_probe_clear().is_ok());
+    }
 }
